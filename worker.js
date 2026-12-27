@@ -1,4 +1,4 @@
-importScripts("pyodide.js", "ort.wasm.min.js");
+importScripts("pyodide.js");
 // Shared memory is available only on a cross-origin isolated page.
 const threads =
   self.crossOriginIsolated &&
@@ -6,54 +6,70 @@ const threads =
   (navigator.deviceMemory ?? 4) >= 4
     ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1))
     : 1;
-ort.env.wasm.numThreads = threads;
-ort.env.wasm.wasmPaths = new URL("./", location.href).href;
-const models = {},
-  maps = [];
-let current = 0;
+const maps = [];
+const keyStride = 640 * 373,
+  keySize = keyStride * 12,
+  queryStride = 600 * 333;
+let current = 0,
+  runner,
+  failed,
+  single = false;
+const waiting = new Map(),
+  completed = new Map();
 function progress(message) {
   postMessage({ message });
 }
-async function releaseModel(name) {
-  await models[name].release();
-  delete models[name];
-  current = 0;
-}
-// Only keys need the 20-pixel decoding halo. Query centres are in the native field.
-const keyStride = 640 * 373,
-  queryStride = 600 * 333,
-  keySize = 12 * keyStride;
-function pack(a) {
-  const m = (maps[current] ??= new Float32Array(keySize + 18 * queryStride));
-  current++;
-  let offset = 0;
-  for (let c = 1; c < 31; c++) {
-    const pad = c <= 12 ? 4 : 24,
-      width = c <= 12 ? 373 : 333;
-    let src = c * stride + pad * 384 + pad;
-    for (let row = pad; row < 648 - pad; row++, src += 384) {
-      m.set(a.subarray(src, src + width), offset);
-      offset += width;
-    }
+function receive(id) {
+  if (failed) return Promise.reject(failed);
+  if (completed.has(id)) {
+    const item = completed.get(id);
+    completed.delete(id);
+    return Promise.resolve(item);
   }
+  return new Promise((resolve, reject) => waiting.set(id, { resolve, reject }));
+}
+function startRunner() {
+  runner = new Worker("infer.js");
+  function fail(reason) {
+    failed = Error(reason);
+    for (const pending of waiting.values()) pending.reject(failed);
+    waiting.clear();
+  }
+  runner.onerror = (e) => fail(e.message);
+  runner.onmessage = ({ data }) => {
+    if (data.error) {
+      fail(data.error);
+      return;
+    }
+    if (waiting.has(data.id)) {
+      waiting.get(data.id).resolve(data);
+      waiting.delete(data.id);
+    } else completed.set(data.id, data);
+  };
+  runner.postMessage({ threads: single ? 1 : threads });
+  return receive("ready");
+}
+async function releaseModel(name) {
+  if (name === "segment")
+    runner.postMessage(
+      { spare: maps },
+      maps.map((a) => a.buffer),
+    );
+  maps.length = current = 0;
 }
 async function network(name, x) {
-  if (!models[name])
-    models[name] = await ort.InferenceSession.create(binaries[name], {
-      executionProviders: ["wasm"],
-    });
-  const buffer = x.getBuffer("f32");
-  try {
-    const input = new ort.Tensor("float32", buffer.data, [1, 3, 648, 384]);
-    const { features } = await models[name].run({ image: input });
-    const a = features.data;
-    pack(a);
-    const heat = a.slice(0, 648 * 384);
-    features.dispose();
-    return heat;
-  } finally {
-    buffer.release();
+  if (name === "segment") {
+    const buf = x.getBuffer("f32");
+    try {
+      const input = buf.data.slice();
+      runner.postMessage({ input }, [input.buffer]);
+    } finally {
+      buf.release();
+    }
   }
+  const { map, heat } = await receive(name + current);
+  maps[current++] = map;
+  return heat;
 }
 function forest(a, b, c, bias) {
   const x = a.getBuffer("f32"),
@@ -122,48 +138,25 @@ function decode(idx, points) {
   }
 }
 async function initialize() {
-  const preload = Promise.all(
-    ["engine.zip", "control.onnx", "measure.onnx"].map(async (f) =>
-      (await fetch(f)).arrayBuffer(),
-    ),
-  );
-  const start = async () => {
-    const bytes = await (await fetch("segment.onnx")).arrayBuffer();
-    const session = ort.InferenceSession.create(bytes, {
-      executionProviders: ["wasm"],
-    });
-    if (ort.env.wasm.numThreads === 1) return session;
-    // A browser may advertise shared memory but block nested worker creation.
-    let timer;
-    try {
-      return await Promise.race([
-        session,
-        new Promise((_, reject) => {
-          timer = setTimeout(
-            () => reject(Error("CPU threads failed to start")),
-            15000,
-          );
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-  const ortReady = start();
+  const filtersReady = fetch("filters.wasm")
+    .then((r) => r.arrayBuffer())
+    .then((b) => WebAssembly.instantiate(b));
+  const preload = fetch("engine.zip").then((r) => r.arrayBuffer());
+  const ortReady = startRunner();
   ortReady.catch(() => {});
   const py = await loadPyodide({ indexURL: new URL("./", location.href).href });
-  await py.loadPackage(["numpy", "scipy", "pillow", "opencv-python"]);
-  const [zip, control, measure] = await preload;
-  binaries = { control, measure };
+  await py.loadPackage(["numpy", "scipy", "pillow"]);
+  const zip = await preload;
   py.unpackArchive(zip, "zip");
-  models.segment = await ortReady;
+  filters = (await filtersReady).instance.exports;
+  await ortReady;
   await py.runPythonAsync("from engine import run");
   return py;
 }
-let ready, binaries;
+let ready;
 onmessage = async ({ data }) => {
   try {
-    if (data.single) ort.env.wasm.numThreads = 1;
+    single = !!data.single;
     if (data.warm) {
       ready ??= initialize();
       await ready;
@@ -180,7 +173,7 @@ onmessage = async ({ data }) => {
   } catch (e) {
     console.error(String(e));
     postMessage({
-      retry: ort.env.wasm.numThreads > 1,
+      retry: !single && threads > 1,
       error:
         "Unable to complete on-device analysis. Try a current browser with more available memory.",
     });
@@ -188,3 +181,31 @@ onmessage = async ({ data }) => {
     maps.length = 0;
   }
 };
+
+let filters;
+function filtered(image, kernel, r, reflect) {
+  const src = image.getBuffer("f32"),
+    k = kernel?.getBuffer("f32");
+  try {
+    const [h, w] = src.shape;
+    if (
+      h > 600 ||
+      w > 333 ||
+      r < 1 ||
+      r >= Math.min(w, h) ||
+      r > 174 ||
+      (!k && r > 36)
+    )
+      throw Error("Unexpected filter dimensions");
+    const buf = filters.memory.buffer;
+    new Float32Array(buf, filters.src(), w * h).set(src.data);
+    if (k) {
+      new Float32Array(buf, filters.kernel(), r * 2 + 1).set(k.data);
+      filters.gaussian(w, h, r, reflect);
+    } else filters.box(w, h, r);
+    return new Float32Array(buf, filters.dst(), w * h).slice();
+  } finally {
+    src.release();
+    k?.release();
+  }
+}
