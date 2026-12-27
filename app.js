@@ -1,4 +1,8 @@
 // Start fetching while the file picker is open. Only static assets are cached.
+const compactDevice =
+  /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1) ||
+  (navigator.deviceMemory ?? 4) < 4;
 let warmed = null,
   expiry;
 function preheat() {
@@ -6,7 +10,7 @@ function preheat() {
     warmed ||
     document.hidden ||
     navigator.connection?.saveData ||
-    (navigator.deviceMemory ?? 4) < 4
+    compactDevice
   )
     return;
   try {
@@ -78,12 +82,29 @@ function processImage(worker, file, side, single = false) {
     };
     file
       .arrayBuffer()
-      .then((buf) => worker.postMessage({ file: buf, side, single }, [buf]))
+      .then((buf) =>
+        worker.postMessage(
+          { file: buf, side, single, compact: compactDevice },
+          [buf],
+        ),
+      )
       .catch(() => finish(null, "Cannot open this file."));
   });
 }
 if ("serviceWorker" in navigator)
-  navigator.serviceWorker.register("./cache.js").catch(() => {});
+  navigator.serviceWorker
+    .register("./cache.js")
+    .then(async () => {
+      if (
+        document.hidden ||
+        navigator.connection?.saveData ||
+        /2g/.test(navigator.connection?.effectiveType || "")
+      )
+        return;
+      const registration = await navigator.serviceWorker.ready;
+      registration.active?.postMessage("prepare");
+    })
+    .catch(() => {});
 
 const views = Array.from(document.querySelectorAll(".viewport")),
   levels = [1, 1.5, 2, 3, 4, 6, 8];

@@ -16,7 +16,9 @@ let current = 0,
   single = false;
 const waiting = new Map(),
   completed = new Map();
+let phase = "Starting analysis";
 function progress(message) {
+  phase = message;
   postMessage({ message });
 }
 function receive(id) {
@@ -50,7 +52,8 @@ function startRunner() {
   return receive("ready");
 }
 async function releaseModel(name) {
-  if (name === "segment")
+  if (self.serialMode) await serialNet.release(name, maps);
+  else if (name === "segment")
     runner.postMessage(
       { spare: maps },
       maps.map((a) => a.buffer),
@@ -58,6 +61,18 @@ async function releaseModel(name) {
   maps.length = current = 0;
 }
 async function network(name, x) {
+  if (self.serialMode) {
+    const view = x.getBuffer("f32");
+    let input;
+    try {
+      input = view.data.slice();
+    } finally {
+      view.release();
+    }
+    const { map, heat } = await serialNet.predict(name, input);
+    maps[current++] = map;
+    return heat;
+  }
   if (name === "segment") {
     const buf = x.getBuffer("f32");
     try {
@@ -142,13 +157,16 @@ async function initialize() {
     .then((r) => r.arrayBuffer())
     .then((b) => WebAssembly.instantiate(b));
   const preload = fetch("engine.zip").then((r) => r.arrayBuffer());
-  const ortReady = startRunner();
+  if (self.serialMode) importScripts("infer.js");
+  const ortReady = self.serialMode ? serialNet.init() : startRunner();
   ortReady.catch(() => {});
   const py = await loadPyodide({ indexURL: new URL("./", location.href).href });
+  progress("Loading image tools");
   await py.loadPackage(["numpy", "scipy", "pillow"]);
   const zip = await preload;
   py.unpackArchive(zip, "zip");
   filters = (await filtersReady).instance.exports;
+  progress("Starting the models");
   await ortReady;
   await py.runPythonAsync("from engine import run");
   return py;
@@ -157,6 +175,12 @@ let ready;
 onmessage = async ({ data }) => {
   try {
     single = !!data.single;
+    self.serialMode =
+      single ||
+      typeof Worker === "undefined" ||
+      (navigator.deviceMemory ?? 4) < 4 ||
+      /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+      data.compact;
     if (data.warm) {
       ready ??= initialize();
       await ready;
@@ -164,6 +188,7 @@ onmessage = async ({ data }) => {
     }
     progress("Loading the on-device engine");
     const py = await (ready ??= initialize());
+    progress("Reading the image");
     py.globals.set("payload", new Uint8Array(data.file));
     py.globals.set("side", data.side);
     const result = await py.runPythonAsync(
@@ -171,11 +196,23 @@ onmessage = async ({ data }) => {
     );
     postMessage({ result });
   } catch (e) {
-    console.error(String(e));
+    const detail = String(e);
+    const hint =
+      /out of memory|memory access|cannot enlarge|allocation failed|array buffer allocation|RangeError/i.test(
+        detail,
+      )
+        ? "Memory limit reached. Close other tabs and retry."
+        : /fetch|load failed|network|download|importScripts|integrity/i.test(
+              detail,
+            )
+          ? "Engine download failed. Check the connection and reload."
+          : /wasm|WebAssembly|backend|SIMD/i.test(detail)
+            ? "The browser could not start the WebAssembly engine. Reload and retry."
+            : "Analysis stopped. Reload and retry. If it repeats, report this step.";
+    console.error(phase, hint);
     postMessage({
-      retry: !single && threads > 1,
-      error:
-        "Unable to complete on-device analysis. Try a current browser with more available memory.",
+      retry: !self.serialMode,
+      error: phase + " — " + hint,
     });
   } finally {
     maps.length = 0;
