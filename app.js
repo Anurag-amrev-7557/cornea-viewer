@@ -1,20 +1,65 @@
-function onDevice(file, side) {
+// Start fetching while the file picker is open. Only static assets are cached.
+let warmed = null,
+  expiry;
+function preheat() {
+  if (
+    warmed ||
+    document.hidden ||
+    navigator.connection?.saveData ||
+    (navigator.deviceMemory ?? 4) < 4
+  )
+    return;
+  try {
+    const w = (warmed = new Worker("worker.js"));
+    function retire() {
+      if (warmed === w) {
+        w.terminate();
+        warmed = null;
+      }
+    }
+    w.onerror = retire;
+    w.onmessage = (e) => {
+      if (e.data.error) retire();
+    };
+    expiry = setTimeout(retire, 45000);
+    w.postMessage({ warm: true });
+  } catch {
+    warmed = null;
+  }
+}
+document.getElementById("choose").addEventListener("click", preheat);
+async function onDevice(file, side) {
+  const w = warmed;
+  warmed = null;
+  clearTimeout(expiry);
+  try {
+    return await processImage(w || new Worker("worker.js"), file, side);
+  } catch (err) {
+    if (!err.retry) throw err;
+    return processImage(new Worker("worker.js"), file, side, true);
+  }
+}
+function processImage(worker, file, side, single = false) {
   return new Promise((resolve, reject) => {
-    const worker = new Worker("worker.js");
+    let settled = false;
     const timer = setTimeout(
       () => finish(null, "Analysis timed out. Try a faster device."),
       240000,
     );
-    function finish(value, error) {
+    function finish(value, error, retry = false) {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       worker.terminate();
-      if (error) reject(new Error(error));
+      if (error)
+        reject(Object.assign(new Error(error), { retry: retry && !single }));
       else resolve(value);
     }
     worker.onerror = () =>
       finish(
         null,
         "On-device engine failed to load. Check your connection and browser support.",
+        crossOriginIsolated,
       );
     worker.onmessage = ({ data }) => {
       if (data.message) {
@@ -22,18 +67,18 @@ function onDevice(file, side) {
         return;
       }
       if (data.error) {
-        finish(null, data.error);
+        finish(null, data.error, data.retry);
         return;
       }
       try {
         finish(JSON.parse(data.result));
       } catch {
-        finish(null, "Unable to read results.");
+        finish(null, "Cannot read the analysis result.");
       }
     };
     file
       .arrayBuffer()
-      .then((buf) => worker.postMessage({ file: buf, side }, [buf]))
+      .then((buf) => worker.postMessage({ file: buf, side, single }, [buf]))
       .catch(() => finish(null, "Cannot open this file."));
   });
 }
